@@ -61,17 +61,59 @@
     {
       plugin = pkgs.vimPlugins.nerdtree;
       config = ''
-        -- Ctrl-h/j/k/l move between vim splits and herdr panes.
-        if vim.env.HERDR_ENV then
-          for key, direction in pairs({ h = 'left', j = 'down', k = 'up', l = 'right' }) do
-            vim.keymap.set('n', '<C-' .. key .. '>', function()
-              local win = vim.api.nvim_get_current_win()
-              vim.cmd('wincmd ' .. key)
-              if vim.api.nvim_get_current_win() == win then
-                vim.fn.system({ 'herdr', 'pane', 'focus', '--current', '--direction', direction })
-              end
-            end)
+        -- Ctrl-h/j/k/l move between vim splits and herdr panes, the way
+        -- vim-tmux-navigator does under tmux. Herdr desktop keeps the keys
+        -- to itself, so there its vim-nav mod (packages/herdr-vim-nav.nix in
+        -- nix-darwin, on the Mac showing this terminal) calls herdr_nav()
+        -- over the socket below instead of typing them, and moves to the
+        -- next pane when vim is at its edge.
+        local function split_go(key) -- true when the cursor reached another split
+          local win = vim.api.nvim_get_current_win()
+          pcall(vim.cmd, 'wincmd ' .. key)
+          return vim.api.nvim_get_current_win() ~= win
+        end
+
+        -- 1: vim took the key. 0: already at that edge, Herdr moves on.
+        -- sent_ms is this machine's clock, read just before the call.
+        function _G.herdr_nav(key, sent_ms)
+          -- The mod stops waiting and moves on by itself; a request only
+          -- reached later (vim was busy) must not move as well.
+          local sec, usec = vim.uv.gettimeofday()
+          if sec * 1000 + usec / 1000 - sent_ms > 300 then return 1 end
+          local mode = vim.api.nvim_get_mode().mode
+          if mode ~= 'n' and mode ~= 'nt' then
+            -- Insert, visual, terminal: the key means what it does when typed.
+            vim.api.nvim_input('<C-' .. key .. '>')
+            return 1
           end
+          return split_go(key) and 1 or 0
+        end
+
+        -- The keys as typed: outside Herdr desktop, or passed on by herdr_nav.
+        for key, direction in pairs({ h = 'left', j = 'down', k = 'up', l = 'right' }) do
+          vim.keymap.set('n', '<C-' .. key .. '>', function()
+            if split_go(key) then return end
+            if vim.env.HERDR_ENV then -- the herdr TUI
+              vim.fn.system({ 'herdr', 'pane', 'focus', '--current', '--direction', direction })
+            end
+          end)
+        end
+
+        -- Where the vim-nav mod finds this terminal's nvim. One started in
+        -- another nvim's :terminal ($NVIM) leaves the outer one in charge.
+        if vim.env.HC_TERMINAL_ID and not vim.env.NVIM then
+          local dir = vim.fn.expand('~/.local/state/herdr-vim-nav')
+          local sock = dir .. '/' .. vim.env.HC_TERMINAL_ID .. '.sock'
+          local function listen()
+            vim.fn.mkdir(dir, 'p')
+            pcall(vim.fn.serverstop, sock)
+            -- Left behind by a crash, or taken by an nvim started while
+            -- this one was suspended.
+            vim.fn.delete(sock)
+            pcall(vim.fn.serverstart, sock)
+          end
+          listen()
+          vim.api.nvim_create_autocmd('VimResume', { callback = listen })
         end
 
         vim.keymap.set('n', '<C-n>', ':NERDTree<CR>')
